@@ -1104,12 +1104,19 @@ Program Behavior
     (default: yes). The hook downloads and validates the image chunks, rebuilds
     the MPEG-TS segments in temporary files, and passes a complete HLS playlist
     with the full duration to the normal demuxer as soon as the first segment is
-    ready. Following segments are reconstructed in the background. Seeking to
-    a segment that is not ready pauses playback while that segment is
-    reconstructed, then retries the seek automatically. Temporary disk usage
-    grows with the amount reconstructed. ``curl`` must be available for remote
-    playlists and image URLs. Standard HLS playlists are left to the normal
-    demuxer.
+    ready. Master playlists are supported: each VID1 video variant and each
+    alternate audio playlist is reconstructed independently, including
+    playlists with multiple audio tracks. Playback starts once the first
+    segment for each VID1 track is ready; following segments are reconstructed
+    in the background. Seeking to a segment that is not ready pauses playback
+    until the corresponding segments across tracks are reconstructed, then
+    retries the seek automatically. A new seek cancels in-flight downloads for
+    obsolete segments and gives the requested segments priority. Playback also
+    pauses near an unready segment boundary to avoid reaching a missing
+    segment, and resumes when reconstruction completes. Temporary disk usage
+    grows with the amount reconstructed. ``curl`` must be available for
+    remote playlists and image URLs. Standard HLS playlists are left to the
+    normal demuxer.
 
 ``--load-stats-overlay=<yes|no>``
     Enable the builtin script that shows useful playback information on a key

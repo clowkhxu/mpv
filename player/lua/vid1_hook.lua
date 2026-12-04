@@ -134,7 +134,8 @@ local function fetch(url, limit, timeout, callback)
         "--connect-timeout", "5", "--max-time", tostring(timeout),
         "--max-filesize", tostring(limit), "--output", "-", url,
     }
-    mp.command_native_async({
+    local cancelled = false
+    local request = mp.command_native_async({
         _name = "subprocess",
         args = args,
         capture_stdout = true,
@@ -142,6 +143,9 @@ local function fetch(url, limit, timeout, callback)
         capture_size = limit,
         playback_only = true,
     }, function(success, result, err)
+        if cancelled then
+            return
+        end
         if not success or not result or result.status ~= 0 then
             local detail = result and result.stderr or err or "curl failed"
             callback(nil, trim(detail))
@@ -149,6 +153,15 @@ local function fetch(url, limit, timeout, callback)
         end
         callback(result.stdout or "")
     end)
+    return function()
+        if cancelled then
+            return
+        end
+        cancelled = true
+        if request then
+            mp.abort_async_command(request)
+        end
+    end
 end
 
 local function resolve_url(base, path)
@@ -194,6 +207,7 @@ end
 local function parse_playlist(text, base_url)
     local groups = {}
     local pending = {}
+    local segment_tags = {}
     local duration
     local target_duration = 1
 
@@ -219,7 +233,7 @@ local function parse_playlist(text, base_url)
                 offset = tonumber(fields.OFFSET),
                 bytes = tonumber(fields.BYTES),
                 crc = crc_text and tonumber(crc_text, 16),
-                url = fields.S3_URL or fields.URL,
+                url = fields.S3_URL or fields.URL or fields.SRC,
             }
             if not part.segment or not part.chunk or not part.offset or
                not part.bytes or not part.crc or not part.url or
@@ -232,6 +246,15 @@ local function parse_playlist(text, base_url)
                 return nil, "invalid VID1 part metadata"
             end
             pending[#pending + 1] = part
+        elseif line == "#EXT-X-DISCONTINUITY" or
+               line:match("^#EXT%-X%-KEY:") or
+               line:match("^#EXT%-X%-MAP:") or
+               line:match("^#EXT%-X%-PROGRAM%-DATE%-TIME:") or
+               line == "#EXT-X-GAP" then
+            local resolved = line:gsub('URI="([^"]*)"', function(uri)
+                return 'URI="' .. resolve_url(base_url, uri):gsub('"', '\\"') .. '"'
+            end)
+            segment_tags[#segment_tags + 1] = resolved
         elseif line ~= "" and line:sub(1, 1) ~= "#" and #pending > 0 then
             if not duration or #pending == 0 then
                 return nil, "VID1 segment is missing EXTINF or parts"
@@ -255,8 +278,10 @@ local function parse_playlist(text, base_url)
                 id = segment_id,
                 duration = duration,
                 parts = pending,
+                tags = segment_tags,
             }
             pending = {}
+            segment_tags = {}
             duration = nil
         end
     end
@@ -337,135 +362,41 @@ local function continue_with_error(hook, files, error)
     hook:cont()
 end
 
-local function convert_vid1(text, source, hook)
-    local groups, target_duration_or_error = parse_playlist(text, source)
-    if not groups then
-        continue_with_error(hook, nil, target_duration_or_error)
-        return
+local function write_file(path, data)
+    local file, err = io.open(path, "wb")
+    if not file then
+        return nil, err
     end
-    local target_duration = target_duration_or_error
+    local ok, write_error = file:write(data)
+    local close_ok, close_error = file:close()
+    if not ok or not close_ok then
+        return nil, write_error or close_error or "cannot write temporary playlist"
+    end
+    return true
+end
 
+local function create_vid1_stream(groups, target_duration, files, on_error)
     local base = os.tmpname()
     os.remove(base)
     local playlist_path = base .. ".m3u8"
     local directory, playlist_name = utils.split_path(playlist_path)
-    local files = {playlist_path}
-    local started = false
-    local finished = false
-    local cancelled = false
-    local outputs = {}
-    local segment_states = {}
-    local next_index = 1
-    local sequential_running = false
-    local priority_running = false
-    local pending_priority
-    local pending_seek
-    local seek_handler
-    local schedule_sequential
-    local run_priority
-    local maybe_finish
+    local stream = {
+        groups = groups,
+        playlist_path = playlist_path,
+        segment_states = {},
+        segment_ends = {},
+        files = files,
+        on_error = on_error,
+    }
+    files[#files + 1] = playlist_path
 
-    local segment_ends = {}
     local total_duration = 0
     for i, group in ipairs(groups) do
         total_duration = total_duration + group.duration
-        segment_ends[i] = total_duration
+        stream.segment_ends[i] = total_duration
     end
 
-    local function segment_for_time(time)
-        local low, high = 1, #segment_ends
-        while low < high do
-            local middle = math.floor((low + high) / 2)
-            if time < segment_ends[middle] then
-                high = middle
-            else
-                low = middle + 1
-            end
-        end
-        return low
-    end
-
-    local function set_paused(paused)
-        local ok, err = mp.set_property_native("pause", paused)
-        if not ok then
-            msg.error("VID1: cannot update pause state: " .. (err or "unknown error"))
-        end
-    end
-
-    local function release_pending_seek()
-        local seek = pending_seek
-        pending_seek = nil
-        if seek and not seek.was_paused then
-            set_paused(false)
-        end
-    end
-
-    local function retry_pending_seek(index)
-        local seek = pending_seek
-        if not seek or seek.index ~= index then
-            return
-        end
-        mp.add_timeout(0, function()
-            if cancelled or not started or pending_seek ~= seek then
-                return
-            end
-            pending_seek = nil
-            local ok, err = mp.commandv("seek", seek.time, "absolute", "exact")
-            if not ok then
-                msg.error("VID1: cannot retry seek: " .. (err or "unknown error"))
-            end
-            if not seek.was_paused then
-                set_paused(false)
-            end
-        end)
-    end
-
-    local function cancel()
-        cancelled = true
-        release_pending_seek()
-        if seek_handler then
-            mp.unregister_event(seek_handler)
-            seek_handler = nil
-        end
-        for index, output in pairs(outputs) do
-            output:close()
-            outputs[index] = nil
-        end
-    end
-
-    local function write_playlist(data)
-        local file, err = io.open(playlist_path, "wb")
-        if not file then
-            return nil, err
-        end
-        local ok, write_error = file:write(data)
-        local close_ok, close_error = file:close()
-        if not ok or not close_ok then
-            return nil, write_error or close_error or "cannot write temporary playlist"
-        end
-        return true
-    end
-
-    local function finish(error)
-        if finished or cancelled then
-            return
-        end
-        finished = true
-        if error then
-            for index, output in pairs(outputs) do
-                output:close()
-                outputs[index] = nil
-            end
-            if not started then
-                continue_with_error(hook, files, error)
-                return
-            end
-            msg.error("VID1: " .. error)
-            release_pending_seek()
-        end
-    end
-
-    local function publish_playlist()
+    local function write_playlist()
         local lines = {
             "#EXTM3U",
             "#EXT-X-VERSION:3",
@@ -474,124 +405,154 @@ local function convert_vid1(text, source, hook)
             "#EXT-X-PLAYLIST-TYPE:VOD",
         }
         for i, group in ipairs(groups) do
-            local filename = playlist_name .. string.format(".segment%04d.ts", i - 1)
+            for _, tag in ipairs(group.tags or {}) do
+                lines[#lines + 1] = tag
+            end
             lines[#lines + 1] = string.format("#EXTINF:%.3f,", group.duration)
-            lines[#lines + 1] = filename
+            lines[#lines + 1] =
+                playlist_name .. string.format(".segment%04d.ts", i - 1)
         end
         lines[#lines + 1] = "#EXT-X-ENDLIST"
-        local ok, err = write_playlist(table.concat(lines, "\n") .. "\n")
-        if not ok then
-            return nil, err
-        end
-
-        resources[playlist_path] = {files = files, cancel = cancel}
-        local set_ok, set_error = mp.set_property("stream-open-filename", playlist_path)
-        if not set_ok then
-            resources[playlist_path] = nil
-            return nil, set_error or "cannot switch to rebuilt playlist"
-        end
-        started = true
-        seek_handler = function()
-            if cancelled or finished or not started then
-                return
-            end
-            local time = mp.get_property_number("time-pos")
-            if not time then
-                return
-            end
-            local index = segment_for_time(math.max(0, time))
-            pending_priority = nil
-            if segment_states[index] == "ready" then
-                release_pending_seek()
-                return
-            end
-
-            local was_paused
-            if pending_seek then
-                was_paused = pending_seek.was_paused
-            else
-                was_paused = mp.get_property_native("pause") == true
-            end
-            pending_seek = {time = time, index = index, was_paused = was_paused}
-            if not was_paused then
-                set_paused(true)
-            end
-            if not segment_states[index] then
-                pending_priority = index
-                msg.verbose("VID1: reconstructing segment " .. index .. " for seek")
-                run_priority()
-            end
-        end
-        mp.register_event("seek", seek_handler)
-        msg.info("VID1 playback started; reconstructing remaining segments")
-        hook:cont()
-        return true
+        return write_file(playlist_path, table.concat(lines, "\n") .. "\n")
     end
 
-    local function build_segment(index, callback)
+    local active_builds = {}
+    local cancelled = false
+    local next_index = 1
+    local sequential_running = false
+    local priority_running = false
+    local pending_priority
+    local run_priority
+    local schedule_sequential
+
+    local function cancel_build(task)
+        if task.cancelled then
+            return
+        end
+        task.cancelled = true
+        if task.cancel_fetch then
+            task.cancel_fetch()
+            task.cancel_fetch = nil
+        end
+        if task.output then
+            task.output:close()
+            task.output = nil
+        end
+        active_builds[task.index] = nil
+        stream.segment_states[task.index] = nil
+        os.remove(task.path)
+        if task.kind == "sequential" then
+            sequential_running = false
+        elseif task.kind == "priority" then
+            priority_running = false
+        end
+    end
+
+    function stream.cancel()
+        cancelled = true
+        local active = {}
+        for _, task in pairs(active_builds) do
+            active[#active + 1] = task
+        end
+        for _, task in ipairs(active) do
+            cancel_build(task)
+        end
+    end
+
+    function stream:cancel_obsolete(index)
+        stream.prefetch_paused = true
+        if pending_priority ~= index then
+            pending_priority = nil
+        end
+        local obsolete = {}
+        for active_index, task in pairs(active_builds) do
+            if active_index ~= index then
+                obsolete[#obsolete + 1] = task
+            end
+        end
+        for _, task in ipairs(obsolete) do
+            cancel_build(task)
+        end
+        next_index = index + 1
+    end
+
+    local function build_segment(index, callback, kind)
         local group = groups[index]
-        segment_states[index] = "building"
+        stream.segment_states[index] = "building"
         local filename = playlist_name .. string.format(".segment%04d.ts", index - 1)
         local path = utils.join_path(directory, filename)
         files[#files + 1] = path
         local output, err = io.open(path, "wb")
         if not output then
-            finish(err or "cannot create temporary segment")
+            stream.on_error(err or "cannot create temporary segment")
             return
         end
-        outputs[index] = output
+        local task = {
+            index = index,
+            kind = kind,
+            path = path,
+            output = output,
+        }
+        active_builds[index] = task
 
         local function close_output()
             output:close()
-            outputs[index] = nil
+            task.output = nil
+            active_builds[index] = nil
         end
 
         local part_index = 1
         local function process_part()
-            if cancelled or finished then
+            if cancelled or task.cancelled then
                 return
             end
             if part_index > #group.parts then
                 local ok, close_error = output:close()
-                outputs[index] = nil
+                task.output = nil
+                active_builds[index] = nil
                 if not ok then
-                    finish(close_error or "cannot close temporary segment")
+                    stream.on_error(close_error or "cannot close temporary segment")
                     return
                 end
-                if not started then
-                    local published, publish_error = publish_playlist()
-                    if not published then
-                        finish(publish_error or "cannot write temporary playlist")
+                if not stream.playlist_written then
+                    local write_ok, write_error = write_playlist()
+                    if not write_ok then
+                        stream.on_error(write_error or "cannot write temporary playlist")
                         return
                     end
+                    stream.playlist_written = true
                 end
-                segment_states[index] = "ready"
-                retry_pending_seek(index)
-                callback()
+                stream.segment_states[index] = "ready"
+                if stream.on_segment_ready then
+                    stream.on_segment_ready(index)
+                end
+                callback(index)
                 return
             end
 
             local part = group.parts[part_index]
-            fetch(part.url, MAX_IMAGE_SIZE, 60, function(image, fetch_error)
-                if cancelled or finished then
+            task.cancel_fetch = fetch(part.url, MAX_IMAGE_SIZE, 60,
+                function(image, fetch_error)
+                task.cancel_fetch = nil
+                if cancelled or task.cancelled then
                     return
                 end
                 if not image then
                     close_output()
-                    finish("cannot fetch chunk " .. part.chunk .. ": " ..
-                           (fetch_error or "unknown error"))
+                    stream.on_error("cannot fetch chunk " .. part.chunk .. ": " ..
+                                    (fetch_error or "unknown error"))
                     return
                 end
                 local payload, decode_error = extract_part(image, part)
                 if not payload then
                     close_output()
-                    finish(decode_error)
+                    stream.on_error(decode_error)
                     return
                 end
                 local ok, write_error = output:write(payload)
                 if not ok then
                     close_output()
-                    finish(write_error or "cannot write temporary segment")
+                    stream.on_error(write_error or "cannot write temporary segment")
                     return
                 end
                 part_index = part_index + 1
@@ -601,28 +562,35 @@ local function convert_vid1(text, source, hook)
         process_part()
     end
 
-    maybe_finish = function()
-        if cancelled or finished or sequential_running or priority_running or
-           pending_priority or next_index <= #groups then
+    local function request_priority(index)
+        if cancelled or stream.segment_states[index] then
             return
         end
-        for i = 1, #groups do
-            if segment_states[i] ~= "ready" then
-                return
-            end
+        if priority_running then
+            pending_priority = index
+            return
         end
-        finish()
+        priority_running = true
+        build_segment(index, function()
+            priority_running = false
+            if pending_priority then
+                local pending = pending_priority
+                pending_priority = nil
+                request_priority(pending)
+            end
+            schedule_sequential()
+        end, "priority")
     end
 
+    run_priority = request_priority
     schedule_sequential = function()
-        if cancelled or finished or sequential_running then
+        if cancelled or sequential_running or stream.prefetch_paused then
             return
         end
-        while next_index <= #groups and segment_states[next_index] do
+        while next_index <= #groups and stream.segment_states[next_index] do
             next_index = next_index + 1
         end
         if next_index > #groups then
-            maybe_finish()
             return
         end
         local index = next_index
@@ -631,36 +599,433 @@ local function convert_vid1(text, source, hook)
         build_segment(index, function()
             sequential_running = false
             schedule_sequential()
-            maybe_finish()
-        end)
+        end, "sequential")
     end
 
-    run_priority = function()
-        if cancelled or finished or priority_running then
+    function stream.start()
+        schedule_sequential()
+    end
+
+    function stream:request(index)
+        if not stream.segment_states[index] then
+            run_priority(index)
+        elseif not stream.prefetch_paused then
+            schedule_sequential()
+        end
+    end
+
+    function stream:resume_prefetch()
+        stream.prefetch_paused = false
+        schedule_sequential()
+    end
+
+    function stream:index_for_time(time)
+        local low, high = 1, #stream.segment_ends
+        while low < high do
+            local middle = math.floor((low + high) / 2)
+            if time < stream.segment_ends[middle] then
+                high = middle
+            else
+                low = middle + 1
+            end
+        end
+        return low
+    end
+
+    return stream
+end
+
+local function start_vid1_playback(streams, master_text, master_source, hook)
+    local files = streams[1].files
+    local started = false
+    local failed = false
+    local pending_seek
+    local retrying_seek
+    local seek_handler
+    local time_handler
+    local last_position
+    local playback_path
+    local fail
+
+    if master_text then
+        local base = os.tmpname()
+        os.remove(base)
+        playback_path = base .. ".m3u8"
+        files[#files + 1] = playback_path
+    else
+        playback_path = streams[1].playlist_path
+    end
+
+    local function set_paused(paused)
+        local ok, err = mp.set_property_native("pause", paused)
+        if not ok then
+            msg.error("VID1: cannot update pause state: " .. (err or "unknown error"))
+        end
+    end
+
+    local function cancel()
+        for _, stream in ipairs(streams) do
+            stream.cancel()
+        end
+        if seek_handler then
+            mp.unregister_event(seek_handler)
+            seek_handler = nil
+        end
+        if time_handler then
+            mp.unobserve_property(time_handler)
+            time_handler = nil
+        end
+        if pending_seek and not pending_seek.was_paused then
+            set_paused(false)
+        end
+        pending_seek = nil
+    end
+
+    fail = function(error)
+        if failed then
             return
         end
-        while pending_priority do
-            local index = pending_priority
-            pending_priority = nil
-            if not segment_states[index] then
-                priority_running = true
-                build_segment(index, function()
-                    priority_running = false
-                    run_priority()
-                    schedule_sequential()
-                    maybe_finish()
-                end)
+        failed = true
+        for _, stream in ipairs(streams) do
+            stream.cancel()
+        end
+        if not started then
+            continue_with_error(hook, files, error)
+            return
+        end
+        msg.error("VID1: " .. error)
+        if pending_seek and not pending_seek.was_paused then
+            set_paused(false)
+        end
+        pending_seek = nil
+    end
+    for _, stream in ipairs(streams) do
+        stream.on_error = fail
+    end
+
+    local function retry_pending_seek()
+        local seek = pending_seek
+        if not seek then
+            return
+        end
+        for _, requirement in ipairs(seek.requirements) do
+            if requirement.stream.segment_states[requirement.index] ~= "ready" then
                 return
             end
         end
-        maybe_finish()
+        mp.add_timeout(0, function()
+            if failed or not started or pending_seek ~= seek then
+                return
+            end
+            pending_seek = nil
+            local retry = {time = seek.time}
+            retrying_seek = retry
+            mp.add_timeout(1, function()
+                if retrying_seek == retry then
+                    retrying_seek = nil
+                end
+            end)
+            local ok, err = mp.commandv("seek", seek.time, "absolute", "exact")
+            if not ok then
+                retrying_seek = nil
+                msg.error("VID1: cannot retry seek: " .. (err or "unknown error"))
+            end
+            if not seek.was_paused then
+                set_paused(false)
+            end
+            for _, stream in ipairs(streams) do
+                stream:resume_prefetch()
+            end
+        end)
     end
 
-    schedule_sequential()
+    local function request_position(time, reason)
+        local requirements = {}
+        local targets = {}
+        for _, stream in ipairs(streams) do
+            local index = stream:index_for_time(math.max(0, time))
+            targets[#targets + 1] = {stream = stream, index = index}
+            if stream.segment_states[index] ~= "ready" then
+                requirements[#requirements + 1] = {stream = stream, index = index}
+            end
+        end
+        if #requirements == 0 then
+            if reason == "seek" then
+                for _, target in ipairs(targets) do
+                    target.stream:cancel_obsolete(target.index)
+                end
+            end
+            if pending_seek then
+                local was_paused = pending_seek.was_paused
+                pending_seek = nil
+                if not was_paused then
+                    set_paused(false)
+                end
+                for _, stream in ipairs(streams) do
+                    stream:resume_prefetch()
+                end
+            elseif reason == "seek" then
+                for _, stream in ipairs(streams) do
+                    stream:resume_prefetch()
+                end
+            end
+            return
+        end
+
+        local was_paused
+        if pending_seek then
+            was_paused = pending_seek.was_paused
+        else
+            was_paused = mp.get_property_native("pause") == true
+        end
+        pending_seek = {
+            time = time,
+            was_paused = was_paused,
+            requirements = requirements,
+        }
+        if not was_paused then
+            set_paused(true)
+        end
+        for _, target in ipairs(targets) do
+            target.stream:cancel_obsolete(target.index)
+        end
+        for _, requirement in ipairs(requirements) do
+            msg.verbose("VID1: reconstructing segment " .. requirement.index ..
+                        " for " .. reason)
+            requirement.stream:request(requirement.index)
+        end
+    end
+
+    local function publish()
+        if started or failed then
+            return
+        end
+        if master_text then
+            local lines = {}
+            for _, line in ipairs(master_text) do
+                local updated = line
+                local uri = line:match('URI="([^"]*)"')
+                if uri then
+                    local resolved = resolve_url(master_source, uri)
+                    local replacement = master_text.replacements[resolved]
+                    replacement = replacement or resolved
+                    updated = line:gsub('URI="[^"]*"', 'URI="' ..
+                        replacement:gsub('"', '\\"') .. '"', 1)
+                elseif line ~= "" and line:sub(1, 1) ~= "#" then
+                    local resolved = resolve_url(master_source, line)
+                    local replacement = master_text.replacements[resolved]
+                    if replacement then
+                        updated = replacement
+                    else
+                        updated = resolved
+                    end
+                end
+                if not line:match("^#EXT%-X%-VID1%-") then
+                    lines[#lines + 1] = updated
+                end
+            end
+            local ok, err = write_file(playback_path,
+                                      table.concat(lines, "\n") .. "\n")
+            if not ok then
+                fail(err or "cannot write temporary master playlist")
+                return
+            end
+        end
+
+        resources[playback_path] = {files = files, cancel = cancel}
+        local ok, err = mp.set_property("stream-open-filename", playback_path)
+        if not ok then
+            resources[playback_path] = nil
+            fail(err or "cannot switch to rebuilt playlist")
+            return
+        end
+        started = true
+        seek_handler = function()
+            if failed or not started then
+                return
+            end
+            local time = mp.get_property_number("time-pos")
+            if time then
+                if retrying_seek and math.abs(time - retrying_seek.time) < 0.05 then
+                    retrying_seek = nil
+                    return
+                end
+                retrying_seek = nil
+                request_position(time, "seek")
+            end
+        end
+        mp.register_event("seek", seek_handler)
+        time_handler = function(_, time)
+            if failed or not started or type(time) ~= "number" then
+                return
+            end
+            local previous = last_position
+            last_position = time
+            if pending_seek or mp.get_property_native("pause") == true or
+               mp.get_property_native("seeking") == true or not previous or
+               time <= previous then
+                return
+            end
+
+            for _, stream in ipairs(streams) do
+                local index = stream:index_for_time(math.max(0, time))
+                if stream.segment_states[index] ~= "ready" then
+                    request_position(time, "playback")
+                    return
+                end
+                if index < #stream.groups then
+                    local remaining = stream.segment_ends[index] - time
+                    local buffer_time = math.min(1, stream.groups[index].duration / 4)
+                    if remaining <= buffer_time and
+                       stream.segment_states[index + 1] ~= "ready" then
+                        request_position(stream.segment_ends[index], "playback")
+                        return
+                    end
+                end
+            end
+        end
+        mp.observe_property("time-pos", "number", time_handler)
+        msg.info("VID1 playback started; reconstructing remaining video and audio segments")
+        hook:cont()
+    end
+
+    for _, stream in ipairs(streams) do
+        local original_start = stream.start
+        stream.start = function()
+            stream.on_segment_ready = function(index)
+                if index == 1 then
+                    stream.initial_ready = true
+                    for _, candidate in ipairs(streams) do
+                        if not candidate.initial_ready then
+                            return
+                        end
+                    end
+                    publish()
+                end
+                retry_pending_seek()
+            end
+            original_start()
+        end
+    end
+
+    for _, stream in ipairs(streams) do
+        stream.start()
+    end
+end
+
+local function convert_vid1(text, source, hook)
+    local groups, target_duration_or_error = parse_playlist(text, source)
+    if not groups then
+        continue_with_error(hook, nil, target_duration_or_error)
+        return
+    end
+
+    local stream = create_vid1_stream(groups, target_duration_or_error, {}, function() end)
+    local streams = {stream}
+    start_vid1_playback(streams, nil, nil, hook)
+end
+
+local function is_master_playlist(text)
+    return text:find("#EXT%-X%-STREAM%-INF:") or
+           text:find("#EXT%-X%-MEDIA:")
+end
+
+local function convert_master(text, source, hook)
+    local references = {}
+    local seen = {}
+    local pending_variant = false
+    for line in text:gmatch("[^\r\n]+") do
+        local uri = line:match('URI="([^"]*)"')
+        local is_variant_uri = false
+        if line:match("^%s*#EXT%-X%-STREAM%-INF:") then
+            pending_variant = true
+        elseif pending_variant and line:sub(1, 1) ~= "#" and trim(line) ~= "" then
+            uri = trim(line)
+            pending_variant = false
+            is_variant_uri = true
+        end
+        if uri then
+            local resolved = resolve_url(source, uri)
+            local is_audio_uri = line:match("^%s*#EXT%-X%-MEDIA:") and
+                                 line:match("TYPE=\"?AUDIO")
+            if (manifest_candidate(resolved) or is_variant_uri or is_audio_uri) and
+               not seen[resolved] then
+                seen[resolved] = true
+                references[#references + 1] = resolved
+            end
+        end
+    end
+    if #references == 0 then
+        hook:cont()
+        return
+    end
+
+    local descriptors = {}
+    local remaining = #references
+    local streams = {}
+    local replacements = {}
+    local files = {}
+
+    local function finish_probe()
+        remaining = remaining - 1
+        if remaining > 0 then
+            return
+        end
+
+        for _, url in ipairs(references) do
+            local descriptor = descriptors[url]
+            if descriptor and descriptor.groups then
+                local stream = create_vid1_stream(descriptor.groups,
+                    descriptor.target_duration, files, function() end)
+                streams[#streams + 1] = stream
+                replacements[url] = stream.playlist_path
+            else
+                replacements[url] = url
+            end
+        end
+        if #streams == 0 then
+            hook:cont()
+            return
+        end
+
+        local master = {replacements = replacements}
+        for line in text:gmatch("[^\r\n]+") do
+            master[#master + 1] = line
+        end
+        start_vid1_playback(streams, master, source, hook)
+    end
+
+    for _, url in ipairs(references) do
+        fetch(url, MAX_MANIFEST_SIZE, 8, function(child_text, fetch_error)
+            if child_text and
+               (child_text:find("#EXT%-X%-VID1%-PART:") or
+                child_text:find("#EXT%-X%-VID1%-MODE:EOF")) then
+                local groups, target_duration = parse_playlist(child_text, url)
+                if groups then
+                    descriptors[url] = {
+                        groups = groups,
+                        target_duration = target_duration,
+                    }
+                else
+                    msg.error("VID1: cannot parse child playlist " .. url ..
+                              ": " .. target_duration)
+                end
+            elseif not child_text and fetch_error then
+                msg.verbose("VID1 child playlist probe skipped for " .. url ..
+                            ": " .. fetch_error)
+            end
+            finish_probe()
+        end)
+    end
 end
 
 local function handle_manifest(text, source, hook)
-    if not text:find("#EXT%-X%-VID1%-MODE:EOF") then
+    if is_master_playlist(text) then
+        convert_master(text, source, hook)
+        return
+    end
+    if not text:find("#EXT%-X%-VID1%-MODE:EOF") and
+       not text:find("#EXT%-X%-VID1%-PART:") then
         hook:cont()
         return
     end
@@ -689,7 +1054,11 @@ mp.add_hook("on_load", 5, function(hook)
             msg.verbose("VID1 probe skipped: " .. (err or "cannot read playlist"))
             return
         end
-        if text:find("#EXT%-X%-VID1%-MODE:EOF") then
+        if is_master_playlist(text) then
+            hook:defer()
+            convert_master(text, source, hook)
+        elseif text:find("#EXT%-X%-VID1%-MODE:EOF") or
+               text:find("#EXT%-X%-VID1%-PART:") then
             hook:defer()
             convert_vid1(text, source, hook)
         end
