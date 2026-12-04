@@ -321,8 +321,10 @@ end
 
 local function cleanup_current()
     local path = mp.get_property("stream-open-filename", "")
-    if resources[path] then
-        remove_files(resources[path])
+    local resource = resources[path]
+    if resource then
+        resource.cancel()
+        remove_files(resource.files)
         resources[path] = nil
     end
 end
@@ -349,51 +351,92 @@ local function convert_vid1(text, source, hook)
     local directory, playlist_name = utils.split_path(playlist_path)
     local files = {playlist_path}
     local index = 1
+    local started = false
+    local finished = false
+    local cancelled = false
+    local current_output
 
-    local function finish(error)
-        if error then
-            continue_with_error(hook, files, error)
-            return
+    local function cancel()
+        cancelled = true
+        if current_output then
+            current_output:close()
+            current_output = nil
         end
-        local lines = {
-            "#EXTM3U",
-            "#EXT-X-VERSION:3",
-            "#EXT-X-TARGETDURATION:" .. target_duration,
-            "#EXT-X-MEDIA-SEQUENCE:0",
-            "#EXT-X-PLAYLIST-TYPE:VOD",
-        }
-        for i, group in ipairs(groups) do
-            local filename = playlist_name .. string.format(".segment%04d.ts", i - 1)
-            lines[#lines + 1] = string.format("#EXTINF:%.3f,", group.duration)
-            lines[#lines + 1] = filename
-        end
-        lines[#lines + 1] = "#EXT-X-ENDLIST"
+    end
 
-        local file, err = io.open(playlist_path, "wb")
+    local function write_playlist(data, initial)
+        local file, err = io.open(playlist_path, initial and "wb" or "ab")
         if not file then
-            continue_with_error(hook, files, err or "cannot write temporary playlist")
-            return
+            return nil, err
         end
-        local ok, write_error = file:write(table.concat(lines, "\n"), "\n")
+        local ok, write_error = file:write(data)
         local close_ok, close_error = file:close()
         if not ok or not close_ok then
-            continue_with_error(hook, files, write_error or close_error or
-                                "cannot write temporary playlist")
+            return nil, write_error or close_error or "cannot write temporary playlist"
+        end
+        return true
+    end
+
+    local function finish(error)
+        if finished or cancelled then
             return
+        end
+        finished = true
+        if error then
+            if not started then
+                continue_with_error(hook, files, error)
+                return
+            end
+            msg.error("VID1: " .. error)
+        end
+        local ok, write_error = write_playlist("#EXT-X-ENDLIST\n")
+        if not ok then
+            msg.error("VID1: " .. (write_error or "cannot finish temporary playlist"))
+            if started then
+                mp.commandv("stop")
+            else
+                continue_with_error(hook, files, write_error or
+                                    "cannot finish temporary playlist")
+            end
+        end
+    end
+
+    local function publish_segment(group, filename)
+        local lines = {}
+        if not started then
+            lines = {
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-TARGETDURATION:" .. target_duration,
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:EVENT",
+            }
+        end
+        lines[#lines + 1] = string.format("#EXTINF:%.3f,", group.duration)
+        lines[#lines + 1] = filename
+        local ok, err = write_playlist(table.concat(lines, "\n") .. "\n", not started)
+        if not ok then
+            return nil, err
         end
 
-        resources[playlist_path] = files
-        msg.info("VID1 image segments reconstructed; starting playback")
-        local ok, err = mp.set_property("stream-open-filename", playlist_path)
-        if not ok then
-            resources[playlist_path] = nil
-            continue_with_error(hook, files, err or "cannot switch to rebuilt playlist")
-            return
+        if not started then
+            resources[playlist_path] = {files = files, cancel = cancel}
+            local set_ok, set_error = mp.set_property("stream-open-filename", playlist_path)
+            if not set_ok then
+                resources[playlist_path] = nil
+                return nil, set_error or "cannot switch to rebuilt playlist"
+            end
+            started = true
+            msg.info("VID1 playback started; reconstructing remaining segments")
+            hook:cont()
         end
-        hook:cont()
+        return true
     end
 
     local function process_segment()
+        if cancelled or finished then
+            return
+        end
         if index > #groups then
             finish()
             return
@@ -407,42 +450,58 @@ local function convert_vid1(text, source, hook)
             finish(err or "cannot create temporary segment")
             return
         end
+        current_output = output
 
         local part_index = 1
         local function process_part()
+            if cancelled or finished then
+                return
+            end
             if part_index > #group.parts then
-                local ok, close_error = output:close()
+                local ok, close_error = current_output:close()
+                current_output = nil
                 if not ok then
                     finish(close_error or "cannot close temporary segment")
                     return
                 end
+                local published, publish_error = publish_segment(group, filename)
+                if not published then
+                    finish(publish_error or "cannot update temporary playlist")
+                    return
+                end
                 index = index + 1
-                process_segment()
+                mp.add_timeout(0, process_segment)
                 return
             end
 
             local part = group.parts[part_index]
             fetch(part.url, MAX_IMAGE_SIZE, 60, function(image, fetch_error)
+                if cancelled or finished then
+                    return
+                end
                 if not image then
-                    output:close()
+                    current_output:close()
+                    current_output = nil
                     finish("cannot fetch chunk " .. part.chunk .. ": " ..
                            (fetch_error or "unknown error"))
                     return
                 end
                 local payload, decode_error = extract_part(image, part)
                 if not payload then
-                    output:close()
+                    current_output:close()
+                    current_output = nil
                     finish(decode_error)
                     return
                 end
-                local ok, write_error = output:write(payload)
+                local ok, write_error = current_output:write(payload)
                 if not ok then
-                    output:close()
+                    current_output:close()
+                    current_output = nil
                     finish(write_error or "cannot write temporary segment")
                     return
                 end
                 part_index = part_index + 1
-                process_part()
+                mp.add_timeout(0, process_part)
             end)
         end
         process_part()
@@ -490,8 +549,9 @@ end)
 
 mp.register_event("end-file", cleanup_current)
 mp.register_event("shutdown", function()
-    for _, files in pairs(resources) do
-        remove_files(files)
+    for _, resource in pairs(resources) do
+        resource.cancel()
+        remove_files(resource.files)
     end
     resources = {}
 end)
