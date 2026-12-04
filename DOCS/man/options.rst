@@ -1102,13 +1102,14 @@ Program Behavior
 ``--load-vid1-hook=<yes|no>``
     Enable automatic playback support for VID1 EOF image-backed HLS playlists
     (default: yes). The hook downloads and validates the image chunks, rebuilds
-    the MPEG-TS segments in temporary files, and passes a growing HLS playlist
-    to the normal demuxer. Playback begins when the first segment is ready;
-    following segments are reconstructed in the background. Seeking is limited
-    to segments already reconstructed, and the seekable range grows as
-    reconstruction progresses. Temporary disk usage grows with the amount
-    reconstructed. ``curl`` must be available for remote playlists and image
-    URLs. Standard HLS playlists are left to the normal demuxer.
+    the MPEG-TS segments in temporary files, and passes a complete HLS playlist
+    with the full duration to the normal demuxer as soon as the first segment is
+    ready. Following segments are reconstructed in the background. Seeking to
+    a segment that is not ready pauses playback while that segment is
+    reconstructed, then retries the seek automatically. Temporary disk usage
+    grows with the amount reconstructed. ``curl`` must be available for remote
+    playlists and image URLs. Standard HLS playlists are left to the normal
+    demuxer.
 
 ``--load-stats-overlay=<yes|no>``
     Enable the builtin script that shows useful playback information on a key

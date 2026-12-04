@@ -350,22 +350,91 @@ local function convert_vid1(text, source, hook)
     local playlist_path = base .. ".m3u8"
     local directory, playlist_name = utils.split_path(playlist_path)
     local files = {playlist_path}
-    local index = 1
     local started = false
     local finished = false
     local cancelled = false
-    local current_output
+    local outputs = {}
+    local segment_states = {}
+    local next_index = 1
+    local sequential_running = false
+    local priority_running = false
+    local pending_priority
+    local pending_seek
+    local seek_handler
+    local schedule_sequential
+    local run_priority
+    local maybe_finish
 
-    local function cancel()
-        cancelled = true
-        if current_output then
-            current_output:close()
-            current_output = nil
+    local segment_ends = {}
+    local total_duration = 0
+    for i, group in ipairs(groups) do
+        total_duration = total_duration + group.duration
+        segment_ends[i] = total_duration
+    end
+
+    local function segment_for_time(time)
+        local low, high = 1, #segment_ends
+        while low < high do
+            local middle = math.floor((low + high) / 2)
+            if time < segment_ends[middle] then
+                high = middle
+            else
+                low = middle + 1
+            end
+        end
+        return low
+    end
+
+    local function set_paused(paused)
+        local ok, err = mp.set_property_native("pause", paused)
+        if not ok then
+            msg.error("VID1: cannot update pause state: " .. (err or "unknown error"))
         end
     end
 
-    local function write_playlist(data, initial)
-        local file, err = io.open(playlist_path, initial and "wb" or "ab")
+    local function release_pending_seek()
+        local seek = pending_seek
+        pending_seek = nil
+        if seek and not seek.was_paused then
+            set_paused(false)
+        end
+    end
+
+    local function retry_pending_seek(index)
+        local seek = pending_seek
+        if not seek or seek.index ~= index then
+            return
+        end
+        mp.add_timeout(0, function()
+            if cancelled or not started or pending_seek ~= seek then
+                return
+            end
+            pending_seek = nil
+            local ok, err = mp.commandv("seek", seek.time, "absolute", "exact")
+            if not ok then
+                msg.error("VID1: cannot retry seek: " .. (err or "unknown error"))
+            end
+            if not seek.was_paused then
+                set_paused(false)
+            end
+        end)
+    end
+
+    local function cancel()
+        cancelled = true
+        release_pending_seek()
+        if seek_handler then
+            mp.unregister_event(seek_handler)
+            seek_handler = nil
+        end
+        for index, output in pairs(outputs) do
+            output:close()
+            outputs[index] = nil
+        end
+    end
+
+    local function write_playlist(data)
+        local file, err = io.open(playlist_path, "wb")
         if not file then
             return nil, err
         end
@@ -383,65 +452,85 @@ local function convert_vid1(text, source, hook)
         end
         finished = true
         if error then
+            for index, output in pairs(outputs) do
+                output:close()
+                outputs[index] = nil
+            end
             if not started then
                 continue_with_error(hook, files, error)
                 return
             end
             msg.error("VID1: " .. error)
-        end
-        local ok, write_error = write_playlist("#EXT-X-ENDLIST\n")
-        if not ok then
-            msg.error("VID1: " .. (write_error or "cannot finish temporary playlist"))
-            if started then
-                mp.commandv("stop")
-            else
-                continue_with_error(hook, files, write_error or
-                                    "cannot finish temporary playlist")
-            end
+            release_pending_seek()
         end
     end
 
-    local function publish_segment(group, filename)
-        local lines = {}
-        if not started then
-            lines = {
-                "#EXTM3U",
-                "#EXT-X-VERSION:3",
-                "#EXT-X-TARGETDURATION:" .. target_duration,
-                "#EXT-X-MEDIA-SEQUENCE:0",
-                "#EXT-X-PLAYLIST-TYPE:EVENT",
-            }
+    local function publish_playlist()
+        local lines = {
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-TARGETDURATION:" .. target_duration,
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+        }
+        for i, group in ipairs(groups) do
+            local filename = playlist_name .. string.format(".segment%04d.ts", i - 1)
+            lines[#lines + 1] = string.format("#EXTINF:%.3f,", group.duration)
+            lines[#lines + 1] = filename
         end
-        lines[#lines + 1] = string.format("#EXTINF:%.3f,", group.duration)
-        lines[#lines + 1] = filename
-        local ok, err = write_playlist(table.concat(lines, "\n") .. "\n", not started)
+        lines[#lines + 1] = "#EXT-X-ENDLIST"
+        local ok, err = write_playlist(table.concat(lines, "\n") .. "\n")
         if not ok then
             return nil, err
         end
 
-        if not started then
-            resources[playlist_path] = {files = files, cancel = cancel}
-            local set_ok, set_error = mp.set_property("stream-open-filename", playlist_path)
-            if not set_ok then
-                resources[playlist_path] = nil
-                return nil, set_error or "cannot switch to rebuilt playlist"
-            end
-            started = true
-            msg.info("VID1 playback started; reconstructing remaining segments")
-            hook:cont()
+        resources[playlist_path] = {files = files, cancel = cancel}
+        local set_ok, set_error = mp.set_property("stream-open-filename", playlist_path)
+        if not set_ok then
+            resources[playlist_path] = nil
+            return nil, set_error or "cannot switch to rebuilt playlist"
         end
+        started = true
+        seek_handler = function()
+            if cancelled or finished or not started then
+                return
+            end
+            local time = mp.get_property_number("time-pos")
+            if not time then
+                return
+            end
+            local index = segment_for_time(math.max(0, time))
+            pending_priority = nil
+            if segment_states[index] == "ready" then
+                release_pending_seek()
+                return
+            end
+
+            local was_paused
+            if pending_seek then
+                was_paused = pending_seek.was_paused
+            else
+                was_paused = mp.get_property_native("pause") == true
+            end
+            pending_seek = {time = time, index = index, was_paused = was_paused}
+            if not was_paused then
+                set_paused(true)
+            end
+            if not segment_states[index] then
+                pending_priority = index
+                msg.verbose("VID1: reconstructing segment " .. index .. " for seek")
+                run_priority()
+            end
+        end
+        mp.register_event("seek", seek_handler)
+        msg.info("VID1 playback started; reconstructing remaining segments")
+        hook:cont()
         return true
     end
 
-    local function process_segment()
-        if cancelled or finished then
-            return
-        end
-        if index > #groups then
-            finish()
-            return
-        end
+    local function build_segment(index, callback)
         local group = groups[index]
+        segment_states[index] = "building"
         local filename = playlist_name .. string.format(".segment%04d.ts", index - 1)
         local path = utils.join_path(directory, filename)
         files[#files + 1] = path
@@ -450,7 +539,12 @@ local function convert_vid1(text, source, hook)
             finish(err or "cannot create temporary segment")
             return
         end
-        current_output = output
+        outputs[index] = output
+
+        local function close_output()
+            output:close()
+            outputs[index] = nil
+        end
 
         local part_index = 1
         local function process_part()
@@ -458,19 +552,22 @@ local function convert_vid1(text, source, hook)
                 return
             end
             if part_index > #group.parts then
-                local ok, close_error = current_output:close()
-                current_output = nil
+                local ok, close_error = output:close()
+                outputs[index] = nil
                 if not ok then
                     finish(close_error or "cannot close temporary segment")
                     return
                 end
-                local published, publish_error = publish_segment(group, filename)
-                if not published then
-                    finish(publish_error or "cannot update temporary playlist")
-                    return
+                if not started then
+                    local published, publish_error = publish_playlist()
+                    if not published then
+                        finish(publish_error or "cannot write temporary playlist")
+                        return
+                    end
                 end
-                index = index + 1
-                mp.add_timeout(0, process_segment)
+                segment_states[index] = "ready"
+                retry_pending_seek(index)
+                callback()
                 return
             end
 
@@ -480,23 +577,20 @@ local function convert_vid1(text, source, hook)
                     return
                 end
                 if not image then
-                    current_output:close()
-                    current_output = nil
+                    close_output()
                     finish("cannot fetch chunk " .. part.chunk .. ": " ..
                            (fetch_error or "unknown error"))
                     return
                 end
                 local payload, decode_error = extract_part(image, part)
                 if not payload then
-                    current_output:close()
-                    current_output = nil
+                    close_output()
                     finish(decode_error)
                     return
                 end
-                local ok, write_error = current_output:write(payload)
+                local ok, write_error = output:write(payload)
                 if not ok then
-                    current_output:close()
-                    current_output = nil
+                    close_output()
                     finish(write_error or "cannot write temporary segment")
                     return
                 end
@@ -507,7 +601,62 @@ local function convert_vid1(text, source, hook)
         process_part()
     end
 
-    process_segment()
+    maybe_finish = function()
+        if cancelled or finished or sequential_running or priority_running or
+           pending_priority or next_index <= #groups then
+            return
+        end
+        for i = 1, #groups do
+            if segment_states[i] ~= "ready" then
+                return
+            end
+        end
+        finish()
+    end
+
+    schedule_sequential = function()
+        if cancelled or finished or sequential_running then
+            return
+        end
+        while next_index <= #groups and segment_states[next_index] do
+            next_index = next_index + 1
+        end
+        if next_index > #groups then
+            maybe_finish()
+            return
+        end
+        local index = next_index
+        next_index = index + 1
+        sequential_running = true
+        build_segment(index, function()
+            sequential_running = false
+            schedule_sequential()
+            maybe_finish()
+        end)
+    end
+
+    run_priority = function()
+        if cancelled or finished or priority_running then
+            return
+        end
+        while pending_priority do
+            local index = pending_priority
+            pending_priority = nil
+            if not segment_states[index] then
+                priority_running = true
+                build_segment(index, function()
+                    priority_running = false
+                    run_priority()
+                    schedule_sequential()
+                    maybe_finish()
+                end)
+                return
+            end
+        end
+        maybe_finish()
+    end
+
+    schedule_sequential()
 end
 
 local function handle_manifest(text, source, hook)
