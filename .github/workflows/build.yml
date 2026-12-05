@@ -1,10 +1,12 @@
 name: build
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - master
       - ci
+      - feature/vid1-hls
       - 'release/**'
     tags:
       - 'v0.*'
