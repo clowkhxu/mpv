@@ -215,10 +215,20 @@ local function parse_fields(value)
     for item in value:gmatch("[^,]+") do
         local equal = item:find("=", 1, true)
         if equal then
-            fields[trim(item:sub(1, equal - 1))] = trim(item:sub(equal + 1))
+            local field_value = trim(item:sub(equal + 1))
+            if field_value:sub(1, 1) == '"' and field_value:sub(-1) == '"' then
+                field_value = field_value:sub(2, -2)
+            end
+            fields[trim(item:sub(1, equal - 1))] = field_value
         end
     end
     return fields
+end
+
+local function has_vid1_marker(text)
+    return text:find("#EXT%-X%-VID1%-MODE:EOF") or
+           text:find("#EXT%-X%-VID1%-PART:") or
+           text:find("#EXT%-X%-PART:[^%c]*CHUNK=[^,%s]+[^%c]*CRC32=%x%x%x%x%x%x%x%x")
 end
 
 local function parse_playlist(text, base_url)
@@ -241,8 +251,10 @@ local function parse_playlist(text, base_url)
             if not duration or duration <= 0 or duration > 86400 then
                 return nil, "invalid EXTINF duration"
             end
-        elseif line:match("^#EXT%-X%-VID1%-PART:") then
-            local fields = parse_fields(line:sub(18))
+        elseif line:match("^#EXT%-X%-VID1%-PART:") or
+               line:match("^#EXT%-X%-PART:") then
+            local fields_text = line:match("^#[^:]+:(.*)$")
+            local fields = parse_fields(fields_text or "")
             local crc_text = fields.CRC32
             local part = {
                 segment = tonumber(fields.SEG),
@@ -251,7 +263,7 @@ local function parse_playlist(text, base_url)
                 bytes = tonumber(fields.BYTES),
                 total_bytes = tonumber(fields.TOTAL_BYTES),
                 crc = crc_text and tonumber(crc_text, 16),
-                url = fields.S3_URL or fields.URL or fields.SRC,
+                url = fields.S3_URL or fields.URL or fields.SRC or fields.URI,
             }
             if not part.segment or not part.chunk or not part.offset or
                not part.bytes or not part.crc or not part.url or
@@ -318,12 +330,14 @@ local function parse_playlist(text, base_url)
     end
     table.sort(groups, function(a, b) return a.id < b.id end)
 
-    local expected_chunk = 0
+    local expected_chunk
     local max_duration = 0
     for _, group in ipairs(groups) do
         max_duration = math.max(max_duration, group.duration)
         for _, part in ipairs(group.parts) do
-            if part.chunk ~= expected_chunk then
+            if not expected_chunk then
+                expected_chunk = part.chunk
+            elseif part.chunk ~= expected_chunk then
                 return nil, "VID1 playlist has missing or duplicate chunks"
             end
             expected_chunk = expected_chunk + 1
@@ -341,10 +355,16 @@ local function read_u32(data, pos)
 end
 
 local function extract_part(data, part, is_range)
-    local header = is_range and 1 or part.offset + 1
+    local header = part.offset + 1
     if part.total_bytes and
        #data ~= part.total_bytes and #data ~= HEADER_SIZE + part.bytes then
         return nil, "VID1 image size mismatch at chunk " .. part.chunk
+    end
+    if is_range and #data == HEADER_SIZE + part.bytes then
+        header = 1
+    elseif data:sub(1, 4) ~= MAGIC and
+           #data >= part.offset + HEADER_SIZE + part.bytes then
+        header = part.offset + 1
     end
     if header + HEADER_SIZE - 1 > #data or
        data:sub(header, header + 3) ~= MAGIC then
@@ -561,9 +581,9 @@ local function create_vid1_stream(groups, target_duration, files, on_error)
             local part = group.parts[part_index]
             local range_start
             local range_end
-            if part.total_bytes then
-                range_start = part.offset - HEADER_SIZE
-                range_end = part.offset + part.bytes - 1
+            if part.offset >= 0 then
+                range_start = part.offset
+                range_end = part.offset + HEADER_SIZE + part.bytes - 1
             end
             task.cancel_fetch = fetch(part.url, MAX_IMAGE_SIZE, 60,
                 function(image, fetch_error)
@@ -577,8 +597,7 @@ local function create_vid1_stream(groups, target_duration, files, on_error)
                                     (fetch_error or "unknown error"))
                     return
                 end
-                local is_range = part.total_bytes and
-                                 #image == HEADER_SIZE + part.bytes
+                local is_range = #image == HEADER_SIZE + part.bytes
                 local payload, decode_error = extract_part(image, part, is_range)
                 if not payload then
                     close_output()
@@ -1034,8 +1053,7 @@ local function convert_master(text, source, hook)
     for _, url in ipairs(references) do
         fetch(url, MAX_MANIFEST_SIZE, 8, function(child_text, fetch_error)
             if child_text and
-               (child_text:find("#EXT%-X%-VID1%-PART:") or
-                child_text:find("#EXT%-X%-VID1%-MODE:EOF")) then
+               has_vid1_marker(child_text) then
                 local groups, target_duration = parse_playlist(child_text, url)
                 if groups then
                     descriptors[url] = {
@@ -1060,8 +1078,7 @@ local function handle_manifest(text, source, hook)
         convert_master(text, source, hook)
         return
     end
-    if not text:find("#EXT%-X%-VID1%-MODE:EOF") and
-       not text:find("#EXT%-X%-VID1%-PART:") then
+    if not has_vid1_marker(text) then
         hook:cont()
         return
     end
@@ -1093,8 +1110,7 @@ mp.add_hook("on_load", 5, function(hook)
         if is_master_playlist(text) then
             hook:defer()
             convert_master(text, source, hook)
-        elseif text:find("#EXT%-X%-VID1%-MODE:EOF") or
-               text:find("#EXT%-X%-VID1%-PART:") then
+        elseif has_vid1_marker(text) then
             hook:defer()
             convert_vid1(text, source, hook)
         end
