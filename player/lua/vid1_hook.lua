@@ -105,25 +105,34 @@ local function local_path(url)
     return url
 end
 
-local function read_local_file(path, limit)
+local function read_local_file(path, limit, range_start, range_end)
     local file, err = io.open(path, "rb")
     if not file then
         return nil, err
     end
-    local data = file:read(limit + 1)
+    if range_start then
+        local ok, seek_error = file:seek("set", range_start)
+        if not ok then
+            file:close()
+            return nil, seek_error or "cannot seek in local VID1 image"
+        end
+        limit = math.min(limit, range_end - range_start + 1)
+    end
+    local data = file:read(range_start and limit or limit + 1)
     file:close()
     if not data then
         return nil, "empty or unreadable file"
     end
-    if #data > limit then
+    if not range_start and #data > limit then
         return nil, "file exceeds size limit"
     end
     return data
 end
 
-local function fetch(url, limit, timeout, callback)
+local function fetch(url, limit, timeout, callback, range_start, range_end)
     if not is_http_url(url) then
-        local data, err = read_local_file(local_path(url), limit)
+        local data, err = read_local_file(local_path(url), limit, range_start,
+                                          range_end)
         callback(data, err)
         return
     end
@@ -132,8 +141,16 @@ local function fetch(url, limit, timeout, callback)
         "curl", "--fail", "--location", "--silent", "--show-error",
         "--proto", "=http,https", "--proto-redir", "=http,https",
         "--connect-timeout", "5", "--max-time", tostring(timeout),
-        "--max-filesize", tostring(limit), "--output", "-", url,
     }
+    if range_start then
+        args[#args + 1] = "--range"
+        args[#args + 1] = tostring(range_start) .. "-" .. tostring(range_end)
+    end
+    args[#args + 1] = "--max-filesize"
+    args[#args + 1] = tostring(limit)
+    args[#args + 1] = "--output"
+    args[#args + 1] = "-"
+    args[#args + 1] = url
     local cancelled = false
     local request = mp.command_native_async({
         _name = "subprocess",
@@ -230,8 +247,9 @@ local function parse_playlist(text, base_url)
             local part = {
                 segment = tonumber(fields.SEG),
                 chunk = tonumber(fields.CHUNK),
-                offset = tonumber(fields.OFFSET),
+                offset = tonumber(fields.BYTE_OFFSET or fields.OFFSET),
                 bytes = tonumber(fields.BYTES),
+                total_bytes = tonumber(fields.TOTAL_BYTES),
                 crc = crc_text and tonumber(crc_text, 16),
                 url = fields.S3_URL or fields.URL or fields.SRC,
             }
@@ -239,10 +257,16 @@ local function parse_playlist(text, base_url)
                not part.bytes or not part.crc or not part.url or
                part.segment % 1 ~= 0 or part.chunk % 1 ~= 0 or
                part.offset % 1 ~= 0 or part.bytes % 1 ~= 0 or
+               (part.total_bytes and part.total_bytes % 1 ~= 0) or
                not crc_text:match("^%x%x%x%x%x%x%x%x$") or
                part.crc > 0xFFFFFFFF or
                part.segment < 0 or part.chunk < 0 or part.offset < 0 or
-               part.bytes < 0 or part.bytes > MAX_IMAGE_SIZE - HEADER_SIZE then
+               part.bytes < 0 or part.bytes > MAX_IMAGE_SIZE - HEADER_SIZE or
+               (part.total_bytes and
+                (part.total_bytes < HEADER_SIZE or
+                 part.total_bytes > MAX_IMAGE_SIZE or
+                 part.offset < HEADER_SIZE or
+                 part.offset + part.bytes > part.total_bytes)) then
                 return nil, "invalid VID1 part metadata"
             end
             pending[#pending + 1] = part
@@ -316,8 +340,12 @@ local function read_u32(data, pos)
     return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
-local function extract_part(data, part)
-    local header = part.offset + 1
+local function extract_part(data, part, is_range)
+    local header = is_range and 1 or part.offset + 1
+    if part.total_bytes and
+       #data ~= part.total_bytes and #data ~= HEADER_SIZE + part.bytes then
+        return nil, "VID1 image size mismatch at chunk " .. part.chunk
+    end
     if header + HEADER_SIZE - 1 > #data or
        data:sub(header, header + 3) ~= MAGIC then
         return nil, "VID1 header is missing or invalid at chunk " .. part.chunk
@@ -531,6 +559,12 @@ local function create_vid1_stream(groups, target_duration, files, on_error)
             end
 
             local part = group.parts[part_index]
+            local range_start
+            local range_end
+            if part.total_bytes then
+                range_start = part.offset - HEADER_SIZE
+                range_end = part.offset + part.bytes - 1
+            end
             task.cancel_fetch = fetch(part.url, MAX_IMAGE_SIZE, 60,
                 function(image, fetch_error)
                 task.cancel_fetch = nil
@@ -543,7 +577,9 @@ local function create_vid1_stream(groups, target_duration, files, on_error)
                                     (fetch_error or "unknown error"))
                     return
                 end
-                local payload, decode_error = extract_part(image, part)
+                local is_range = part.total_bytes and
+                                 #image == HEADER_SIZE + part.bytes
+                local payload, decode_error = extract_part(image, part, is_range)
                 if not payload then
                     close_output()
                     stream.on_error(decode_error)
@@ -557,7 +593,7 @@ local function create_vid1_stream(groups, target_duration, files, on_error)
                 end
                 part_index = part_index + 1
                 mp.add_timeout(0, process_part)
-            end)
+            end, range_start, range_end)
         end
         process_part()
     end
