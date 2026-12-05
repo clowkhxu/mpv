@@ -6,6 +6,7 @@ on:
     branches:
       - master
       - ci
+      - feature/vid1-hls
       - 'release/**'
     tags:
       - 'v0.*'
